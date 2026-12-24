@@ -5622,22 +5622,17 @@ class GenericAgentTUI(App[None]):
         self._refresh_all()
 
     def _cmd_reload_keys(self, args, raw):
-        # Force rebuild of every session's llmclients from a fresh mykey.py.
-        # reload_mykeys() uses a module-level mtime cache, so the first agent
-        # to call it consumes the "changed" signal and subsequent agents see
-        # changed=False (and skip rebuild). Invalidate the cache before each
-        # agent so every session picks up the new config.
         try:
             import llmcore
         except Exception as e:
             self._system(f"❌ 无法 import llmcore: {e}"); return
+        llmcore.mykeys_store.reload(force=True)
         n_ok = n_fail = 0
         for sess in self.sessions.values():
             agent = getattr(sess, "agent", None)
             if agent is None:
                 continue
             try:
-                llmcore._mykey_mtime = None
                 agent.load_llm_sessions()
                 n_ok += 1
             except Exception:
@@ -6373,7 +6368,7 @@ class GenericAgentTUI(App[None]):
             running = slash_cmds.running_services()  # {name: pid}
         except Exception:
             running = {}
-        # Mirror hub.pyw: reflect tasks + frontend apps, grouped by kind so the
+        # Mirror service_manager.pyw: reflect tasks + frontend apps, grouped by kind so the
         # picker reads like the GUI launcher.  Picker value = hub-style path.
         choices = []
         preselected = []   # indices into `choices` that are running right now
@@ -6395,7 +6390,7 @@ class GenericAgentTUI(App[None]):
                 else:
                     choices.append((label, s["name"]))
         sess = self.current
-        hint = ("选择要启动的服务（与 hub.pyw 一致：reflect 任务 + frontend 应用）"
+        hint = ("选择要启动的服务（与 service_manager.pyw 一致：reflect 任务 + frontend 应用）"
                 "    Space 勾选 · Enter 提交 · Esc 取消 — 提交后还需二次确认")
         if running:
             hint += f"\n   绿色 = 正在运行（已勾选）；取消勾选即停止该服务（共 {len(running)} 个在运行）"
@@ -6727,7 +6722,7 @@ class GenericAgentTUI(App[None]):
         except Exception:
             pass
         try:
-            dq = sess.agent.put_task(text, source="user")
+            dq = sess.agent.put_task(text, source="user", **({"images": image_paths} if image_paths else {}))
         except Exception as e:
             sess.status = "error"
             self._update_assistant(sess.agent_id, f"[ERROR] put_task: {e}", task_id=tid, refresh_chrome=True)

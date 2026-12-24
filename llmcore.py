@@ -1,4 +1,4 @@
-import os, json, re, time, requests, sys, threading, urllib3, base64, importlib, uuid, pathlib, copy
+import os, json, re, time, requests, sys, threading, urllib3, base64, importlib, uuid, pathlib, copy, platform
 from datetime import datetime
 urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
 _INFLIGHT = {}  # thread ident -> live socket; lets abort() close it even before response headers arrive
@@ -7,52 +7,105 @@ def _conn_request_hook(self, *a, **k):  # after request() the socket is connecte
     r = _orig_conn_request(self, *a, **k); _INFLIGHT[threading.get_ident()] = self.sock; return r
 urllib3.connection.HTTPConnection.request = _conn_request_hook
 _RESP_CACHE_KEY = str(uuid.uuid4()); _RESP_CODEX_KEY = str(uuid.uuid4())
+# Codex 指纹随真实平台走：sandbox 与 UA 的 OS 段必须一致，否则自相矛盾
+_CODEX_SANDBOX = {"win32": "windows_sandbox", "darwin": "macos_seatbelt"}.get(sys.platform, "linux_seccomp")
+_CODEX_UA_OS = f"{platform.system()} {platform.version()}; {'x86_64' if platform.machine().lower() in ('amd64', 'x86_64') else platform.machine().lower()}"
 _ROOT = os.path.dirname(os.path.abspath(__file__))
 if _ROOT not in sys.path: sys.path.append(_ROOT)
 
-def _load_mykeys():
-    global _mykey_path
-    try:
+class MyKeys:
+    def __init__(self):
+        self.path = self.mtime = self.updated_at = None
+        self.data = {}
+        self.lock = threading.Lock()
+
+    def _load(self):
         sys.modules.pop('mykey', None)
-        import mykey; _mykey_path = mykey.__file__
-        return {k: v for k, v in vars(mykey).items() if not k.startswith('_')}
-    except ImportError as e:
-        if getattr(e, 'name', None) != 'mykey':
-            raise Exception(f'[ERROR] mykey.py found but failed to import: {e}') from e
-    except SyntaxError as e:
-        raise Exception(f'[ERROR] mykey.py has syntax error: {e}') from e
-    p = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'mykey.json')
-    if not os.path.exists(p): raise Exception('[ERROR] mykey.py not found in sys.path and mykey.json not found. Run "python configure_mykey.py" or copy mykey_template.py to mykey.py and fill in your keys.')
-    with open(_mykey_path := p, encoding='utf-8') as f: mk = json.load(f)
-    if isinstance(mk, dict) and 'remote_url' in mk: return requests.get(mk['remote_url'], timeout=10).json()
-    return mk
+        spec = importlib.util.find_spec('mykey')
+        if spec is not None:
+            path = spec.origin
+            mt = os.stat(path).st_mtime_ns
+            module = importlib.util.module_from_spec(spec)
+            sys.modules['mykey'] = module
+            # Compile source directly: pyc timestamps only have second precision.
+            try:
+                exec(compile(spec.loader.get_source('mykey'), path, 'exec'), module.__dict__)
+            except BaseException:
+                sys.modules.pop('mykey', None)
+                raise
+            data = {k: v for k, v in vars(module).items() if not k.startswith('_')}
+        else:
+            path = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'mykey.json')
+            mt = os.stat(path).st_mtime_ns
+            with open(path, encoding='utf-8') as f: data = json.load(f)
+            if isinstance(data, dict) and 'remote_url' in data:
+                data = requests.get(data['remote_url'], timeout=10).json()
+        if not isinstance(data, dict): raise ValueError('mykey configuration must be a dict')
+        if os.stat(path).st_mtime_ns != mt: raise RuntimeError('mykey changed while loading')
+        return data, path, mt
 
-_mykey_lock = threading.Lock()
-_mykey_path = _mykey_mtime = None
+    def reload(self, force=False):
+        with self.lock:
+            try:
+                mt = os.stat(self.path).st_mtime_ns if self.path else None
+                if not force and self.updated_at is not None and mt == self.mtime:
+                    return self.data, self.updated_at, False
+                data, path, mt = self._load()
+                self.data, self.path, self.mtime = data, path, mt
+                self.updated_at = max(time.monotonic_ns(), (self.updated_at or 0) + 1)
+                print(f'[Info] Load mykeys from {self.path}')
+                return self.data, self.updated_at, True
+            except Exception:
+                return self.data, self.updated_at, False
+
+    def snapshot(self):
+        data, updated_at, _ = self.reload()
+        return data, updated_at
+
+
+mykeys_store = MyKeys()
+
 def reload_mykeys():
-    global _mykey_mtime
-    try:
-        mt = os.stat(_mykey_path).st_mtime_ns if _mykey_path else -1
-        if mt == _mykey_mtime: return globals().get('mykeys', {}), False
-        with _mykey_lock: mk = _load_mykeys()
-        _mykey_mtime = os.stat(_mykey_path).st_mtime_ns
-        print(f'[Info] Load mykeys from {_mykey_path}')
-        globals().update(mykeys=mk)
-        return mk, True
-    except: return globals().get('mykeys', {}), False
+    data, _, changed = mykeys_store.reload()
+    return data, changed
 
-def __getattr__(name):  # once guard in PEP 562
+def _load_mykeys():
+    with mykeys_store.lock:
+        return mykeys_store._load()[0]
+
+def __getattr__(name):
     if name == 'mykeys': return reload_mykeys()[0]
     raise AttributeError(f"module 'llmcore' has no attribute {name}")
 
-def compress_history_tags(messages, keep_recent=10, max_len=800, force=False, interval=5):
+_MEDIA_REFS = ('image_ref', 'audio_ref')
+
+
+def media_block(source, kind='image', *, expand=False):
+    """Snapshot an explicit local attachment, or expand a history reference."""
+    try:
+        import ga_media
+    except ImportError as exc:
+        return {'type': 'text', 'text': f'[Media unavailable: {exc}. Check local ga_media.py.]'}
+    return ga_media.expand(source) if expand else ga_media.snapshot(source, kind)
+
+
+def _media_cost(m):
+    blocks = m.get('content')
+    if not isinstance(blocks, list) or not any(isinstance(b, dict) and b.get('type') in _MEDIA_REFS for b in blocks): return 0
+    try:
+        import ga_media
+    except ImportError:
+        return 0  # restored references will expand as text
+    return ga_media.cost(m)
+
+def _message_cost(m):
+    return len(json.dumps(m, ensure_ascii=False)) + _media_cost(m)
+
+def compress_history_tags(messages, keep_recent=10, max_len=800):
     """Compress <thinking>/<tool_use>/<tool_result> tags in older messages to save tokens."""
-    compress_history_tags._cd = getattr(compress_history_tags, '_cd', 0) + 1
-    if force: compress_history_tags._cd = 0
-    if compress_history_tags._cd % interval != 0: return messages
-    _before = sum(len(json.dumps(m, ensure_ascii=False)) for m in messages)
+    _before = sum(_message_cost(m) for m in messages)
     _pats = {tag: re.compile(rf'(<{tag}>)([\s\S]*?)(</{tag}>)') for tag in ('thinking', 'think', 'tool_use', 'tool_result')}
-    _hist_pat = re.compile(r'<(history|key_info|earlier_context)>[\s\S]*?</\1>')
+    _hist_pat = re.compile(r'<(history|key_info|earlier_context|global_memory)>[\s\S]*?</\1>')
     def _trunc_str(s): return s[:max_len//2] + '\n...[Truncated]...\n' + s[-max_len//2:] if isinstance(s, str) and len(s) > max_len else s
     def _trunc(text):
         text = _hist_pat.sub(lambda m: f'<{m.group(1)}>[...]</{m.group(1)}>', text)
@@ -76,7 +129,7 @@ def compress_history_tags(messages, keep_recent=10, max_len=800, force=False, in
                             if isinstance(sub, dict) and sub.get('type') == 'text': sub['text'] = _trunc_str(sub.get('text'))
                 elif t == 'tool_use' and isinstance(b.get('input'), dict):
                     for k, v in b['input'].items(): b['input'][k] = _trunc_str(v)
-    print(f"[Cut] {_before} -> {sum(len(json.dumps(m, ensure_ascii=False)) for m in messages)}")
+    print(f"[Cut] {_before} -> {sum(_message_cost(m) for m in messages)}")
     return messages
 
 def _sanitize_leading_user_msg(msg):
@@ -85,7 +138,7 @@ def _sanitize_leading_user_msg(msg):
     msg = dict(msg)  # 浅拷贝外层 dict
     content = msg.get('content')
     if not isinstance(content, list): return msg
-    texts = []
+    texts, blocks = [], []
     for block in content:
         if not isinstance(block, dict): continue
         if block.get('type') == 'tool_result':
@@ -93,7 +146,11 @@ def _sanitize_leading_user_msg(msg):
             if isinstance(c, list): texts.extend(b.get('text', '') for b in c if isinstance(b, dict))
             else: texts.append(str(c))
         elif block.get('type') == 'text': texts.append(block.get('text', ''))
-    msg['content'] = [{"type": "text", "text": '\n'.join(t for t in texts if t)}]
+        elif block.get('type') in _MEDIA_REFS:
+            if texts: blocks.append({'type': 'text', 'text': '\n'.join(t for t in texts if t)})
+            blocks.append(block); texts = []
+    if texts or not blocks: blocks.append({'type': 'text', 'text': '\n'.join(t for t in texts if t)})
+    msg['content'] = blocks
     return msg
 
 _oldprint = print
@@ -108,19 +165,24 @@ def trim_messages_history(history, sess):
     cap = sess.context_win * 3
     target = int(cap * getattr(sess, 'trim_keep_rate', 0.6))
     kp = sess.trim_keep_prefix
-    def cost(ms): return sum(len(json.dumps(m, ensure_ascii=False)) for m in ms)
-    compress_history_tags(history, interval=getattr(sess, 'cut_msg_interval', 7))
+    try: import ga_media
+    except ImportError: pass
+    else: ga_media.trim_media(history, kp)
+    def cost(ms): return sum(_message_cost(m) for m in ms)
+    sess._cd = vars(sess).get('_cd', 0) + 1
+    if sess._cd % getattr(sess, 'cut_msg_interval', 7) == 0: compress_history_tags(history)
     STATS.update(ctx=(c := cost(history)), msgs=len(history)); print(f'[Debug] Current context: {c} chars, {len(history)} messages.')
     if c <= cap: return
-    compress_history_tags(history, keep_recent=4, force=True)
+    sess._cd = 0
+    compress_history_tags(history, keep_recent=4)
     if cost(history) <= target: return
-    pre, post = history[:kp], history[kp:]; costs = [len(json.dumps(m, ensure_ascii=False)) for m in post]; c = cost(pre) + sum(costs); i = 0
+    pre, post = history[:kp], history[kp:]; costs = [_message_cost(m) for m in post]; c = cost(pre) + sum(costs); i = 0
     while len(post) - i > 9 and c > target:
         c -= costs[i]; i += 1
         while i < len(post) and post[i].get('role') != 'user': c -= costs[i]; i += 1
-        if i < len(post): old = costs[i]; post[i] = _sanitize_leading_user_msg(post[i]); costs[i] = len(json.dumps(post[i], ensure_ascii=False)); c += costs[i] - old
+        if i < len(post): old = costs[i]; post[i] = _sanitize_leading_user_msg(post[i]); costs[i] = _message_cost(post[i]); c += costs[i] - old
     post = post[i:]
-    if kp and pre:
+    if i and pre:
         m = pre[-1]
         if m.get('role') == 'assistant' and isinstance(m.get('content'), list):
             m['content'] = [b for b in m['content'] if not (isinstance(b, dict) and b.get('type') == 'tool_use')] or [{"type": "text", "text": "..."}]
@@ -167,6 +229,7 @@ def _parse_claude_sse(resp_lines):
         except Exception as e:
             print(f"[SSE] JSON parse error: {e}, line: {data_str[:200]}")
             continue
+        if not isinstance(evt, dict): continue
         evt_type = evt.get("type", "")
         if evt_type == "message_start":
             usage = evt.get("message", {}).get("usage", {})
@@ -241,7 +304,10 @@ def _try_parse_tool_args(raw):
         return parsed
     return [{"_raw": raw}]
 
-def _parse_openai_sse(resp_lines, api_mode="chat_completions"):
+def _gemini_call_signature(tc):
+    return ((tc.get("extra_content") or {}).get("google") or {}).get("thought_signature")
+
+def _parse_openai_sse(resp_lines, api_mode="chat_completions", gemini=False):
     """Parse OpenAI SSE stream (chat_completions or responses API).
     Yields text chunks, returns list[content_block].
     content_block: {type:'text', text:str} | {type:'tool_use', id:str, name:str, input:dict}
@@ -257,6 +323,7 @@ def _parse_openai_sse(resp_lines, api_mode="chat_completions"):
             if data_str == "[DONE]": break
             try: evt = json.loads(data_str)
             except: continue
+            if not isinstance(evt, dict): continue
             etype = evt.get("type", "")
             if etype == "response.output_text.delta":
                 delta = evt.get("delta", "")
@@ -322,7 +389,8 @@ def _parse_openai_sse(resp_lines, api_mode="chat_completions"):
                 blocks.append({"type": "tool_use", "id": bid, "name": fc["name"], "input": inp})
         return blocks
     else:
-        tc_buf = {}  # index -> {id, name, args}
+        tc_buf = {}  # index -> [{id, name, args}, ...]
+        last_usage = None
         reasoning_text = ""
         for line in resp_lines:
             if not line: continue
@@ -332,6 +400,7 @@ def _parse_openai_sse(resp_lines, api_mode="chat_completions"):
             if data_str == "[DONE]": break
             try: evt = json.loads(data_str)
             except: continue
+            if not isinstance(evt, dict): continue
             ch = (evt.get("choices") or [{}])[0]
             delta = ch.get("delta") or {}
             if rc := delta.get("reasoning_content") or delta.get("reasoning", ""):
@@ -339,26 +408,32 @@ def _parse_openai_sse(resp_lines, api_mode="chat_completions"):
             if delta.get("content"):
                 text = delta["content"]; content_text += text; yield text
             for tc in (delta.get("tool_calls") or []):
-                idx = tc.get("index", 0)
-                has_name = bool(tc.get("function", {}).get("name"))
+                idx, tc_id, fn = tc.get("index", 0), tc.get("id") or "", tc.get("function") or {}
+                name = fn.get("name") or ""
                 if idx not in tc_buf:
-                    if has_name or not tc_buf: tc_buf[idx] = {"id": tc.get("id") or '', "name": "", "args": ""}
+                    if name or not tc_buf or (gemini and "index" in tc): tc_buf[idx] = []
                     else: idx = max(tc_buf)
-                if has_name: tc_buf[idx]["name"] = tc["function"]["name"]
-                if tc.get("function", {}).get("arguments"): tc_buf[idx]["args"] += tc["function"]["arguments"]
-                if tc.get("id") and not tc_buf[idx]["id"]: tc_buf[idx]["id"] = tc["id"]
-            usage = evt.get("usage")
-            if usage: _record_usage(usage, api_mode)
+                cur = tc_buf[idx][-1] if tc_buf[idx] else None
+                if not cur or (tc_id != cur["id"] if (tc_id and cur["id"]) else (
+                    bool(name and cur["name"]) and (name != cur["name"] or cur["args"].rstrip().endswith("}"))
+                )):
+                    cur = {"id": tc_id, "name": "", "args": ""}; tc_buf[idx].append(cur)
+                if name: cur["name"] = name
+                if fn.get("arguments"): cur["args"] += fn["arguments"]
+                if tc_id and not cur["id"]: cur["id"] = tc_id
+                if gemini and (sig := _gemini_call_signature(tc)): cur["_gemini_signature"] = sig
+            last_usage = evt.get("usage") or last_usage
+        _record_usage(last_usage, api_mode)
         blocks = []
         if reasoning_text: blocks.append({"type": "thinking", "thinking": reasoning_text})
         if content_text: blocks.append({"type": "text", "text": content_text})
-        for idx in sorted(tc_buf):
-            tc = tc_buf[idx]
+        for tc in (c for idx in sorted(tc_buf) for c in tc_buf[idx]):
             inps = _try_parse_tool_args(tc["args"])
             for i, inp in enumerate(inps):
                 bid = tc["id"] or ''
                 if len(inps) > 1: bid = f"{bid}_{i}" if bid else f"split_{i}"
                 blocks.append({"type": "tool_use", "id": bid, "name": tc["name"], "input": inp})
+                if i == 0 and "_gemini_signature" in tc: blocks[-1]["_gemini_signature"] = tc["_gemini_signature"]
         return blocks
 
 def _record_usage(usage, api_mode):
@@ -386,7 +461,7 @@ def _record_usage(usage, api_mode):
     else: return
     STATS.update(inp=inp, cached=cached, out=out)
     
-def _parse_openai_json(data, api_mode="chat_completions"):
+def _parse_openai_json(data, api_mode="chat_completions", gemini=False):
     blocks = []
     if api_mode == "responses":
         _record_usage(data.get("usage") or {}, api_mode)
@@ -428,6 +503,7 @@ def _parse_openai_json(data, api_mode="chat_completions"):
             try: args = json.loads(fn.get("arguments", "")) if fn.get("arguments") else {}
             except: args = {"_raw": fn.get("arguments", "")}
             blocks.append({"type": "tool_use", "id": tc.get("id", ""), "name": fn.get("name", ""), "input": args})
+            if gemini and (sig := _gemini_call_signature(tc)): blocks[-1]["_gemini_signature"] = sig
     return blocks
 
 def _stamp_oai_cache_markers(messages, model):
@@ -464,9 +540,12 @@ def _stream_with_retry(sess, url, headers, payload, parse_fn):
         STATS.update(t_start=time.time(), t_ttft=None)
         if not sess.stream: STATS['t_ttft'] = STATS['t_start']
         try:
+            if attempt == 0:  # urllib3 uses the connect timeout for uploads too.
+                request_body = json.dumps(payload, ensure_ascii=False, allow_nan=False).encode('utf-8')
+                timeout = (max(sess.connect_timeout, len(request_body) / (256 * 1024)), sess.read_timeout)
             sess._tid = threading.get_ident()  # abort() looks up _INFLIGHT[_tid]
-            with requests.post(url, headers=headers, json=payload, stream=sess.stream, 
-                               timeout=(sess.connect_timeout, sess.read_timeout), proxies=sess.proxies, verify=sess.verify) as r:
+            with requests.post(url, headers=headers, data=request_body, stream=sess.stream,
+                               timeout=timeout, proxies=sess.proxies, verify=sess.verify) as r:
                 sess.active_response = r
                 if r.status_code >= 400:
                     #pathlib.Path(__file__).parent.joinpath('temp','bad_requests.json').write_text(json.dumps({"url":url,"headers":headers,"payload":payload,"t":time.time()},ensure_ascii=False),encoding='utf-8')
@@ -512,7 +591,20 @@ def _stream_with_retry(sess, url, headers, payload, parse_fn):
             err = f"\n\n[!!! 流异常中断 {type(e).__name__}: {e} !!!]" if streamed else f"!!!Error: {type(e).__name__}: {e}"
             yield err; return [{"type": "text", "text": err}]
 
-def _openai_stream(sess, messages):
+def _codex_client_metadata(sess, model, headers):
+    """Codex CLI 指纹：session 级 ID 固定，turn 级 ID 每次请求新生成；同时写入 headers。"""
+    wid, tid, iid = f"{_RESP_CACHE_KEY}:0", str(uuid.uuid4()), _RESP_CODEX_KEY
+    meta = {"installation_id": iid, "session_id": _RESP_CACHE_KEY, "thread_id": _RESP_CACHE_KEY, "agent_name": "/root", "turn_id": tid,
+            "window_id": wid, "window_number": 0, "context_window_id": _RESP_CACHE_KEY, "request_kind": "turn", "history_initialization": "new",
+            "root_turn_id": tid, "thread_source": "user", "turn_trigger": "exec", "sandbox": _CODEX_SANDBOX, "sandbox_mode": "workspace-write",
+            "auto_review_enabled": False, "node_repl_auto_review_required": False, "node_repl_disabled": False, "analytics_enabled": True,
+            "turn_started_at_unix_ms": int(time.time()*1000), "model": model, "reasoning_effort": sess.reasoning_effort or "medium"}
+    headers.update({"x-codex-beta-features": "remote_compaction_v2", "x-codex-window-id": wid, "session-id": _RESP_CACHE_KEY,
+                    "thread-id": _RESP_CACHE_KEY, "x-client-request-id": tid})
+    return {"x-codex-window-id": wid, "x-codex-installation-id": iid, "session_id": _RESP_CACHE_KEY, "thread_id": _RESP_CACHE_KEY,
+            "turn_id": tid, "root_turn_id": tid, "x-codex-turn-metadata": json.dumps(meta, separators=(',', ':'))}
+
+def _openai_stream(sess, messages, gemini=False):
     model, api_mode = sess.model, sess.api_mode
     ml = model.lower()
     temperature = sess.temperature
@@ -520,11 +612,11 @@ def _openai_stream(sess, messages):
     elif 'minimax' in ml: temperature = max(0.01, min(temperature, 1.0))  # MiniMax requires temp in (0, 1]
     headers = {"Authorization": f"Bearer {sess.api_key}", "Content-Type": "application/json", "Accept": "text/event-stream", 'originator': 'codex_exec'}
     headers["User-Agent"] = sess.user_agent
+    if gemini and not sess.stream: headers["Accept"] = "application/json"
     if api_mode == "responses":
         url = auto_make_url(sess.api_base, "responses")
-        payload = {"model": model, "input": _to_responses_input(messages), "stream": sess.stream, 
-                   "prompt_cache_key": _RESP_CACHE_KEY, "instructions": sess.system or "You are an Omnipotent Executor.",
-                   "client_metadata": {"x-codex-window-id": f"{_RESP_CACHE_KEY}:0","x-codex-installation-id": _RESP_CODEX_KEY},
+        payload = {"model": model, "input": _to_responses_input(messages), "stream": sess.stream, "store": False, "prompt_cache_key": _RESP_CACHE_KEY,
+                   "instructions": sess.system or "You are an Omnipotent Executor.", "client_metadata": _codex_client_metadata(sess, model, headers),
                    'include': ['reasoning.encrypted_content']}
         if sess.reasoning_effort: payload["reasoning"] = {"effort": sess.reasoning_effort}
         if sess.max_tokens: payload["max_output_tokens"] = sess.max_tokens
@@ -540,7 +632,7 @@ def _openai_stream(sess, messages):
     tools = getattr(sess, 'tools', None)
     if tools: payload["tools"] = _prepare_oai_tools(tools, api_mode)
     if sess.service_tier: payload["service_tier"] = sess.service_tier
-    parse_fn = (lambda r: _parse_openai_sse(r.iter_lines(), api_mode)) if sess.stream else (lambda r: _parse_openai_json(r.json(), api_mode))
+    parse_fn = (lambda r: _parse_openai_sse(r.iter_lines(), api_mode, gemini)) if sess.stream else (lambda r: _parse_openai_json(r.json(), api_mode, gemini))
     return (yield from _stream_with_retry(sess, url, headers, payload, parse_fn))
         
 def _prepare_oai_tools(tools, api_mode="chat_completions"):
@@ -576,6 +668,10 @@ def _to_responses_input(messages):
                 if ptype == "text":
                     text = part.get("text", "")
                     if text: parts.append({"type": text_type, "text": text})
+                elif ptype == "input_audio" and role == "user":
+                    audio = part["input_audio"]
+                    mime = 'audio/ogg' if audio['format'] == 'opus' else 'audio/wav'
+                    parts.append({"type": "input_audio", "audio_url": f"data:{mime};base64," + audio["data"]})
                 elif ptype == "image_url":
                     url = (part.get("image_url") or {}).get("url", "")
                     if url and role != "assistant": parts.append({"type": "input_image", "image_url": url})
@@ -590,7 +686,7 @@ def _to_responses_input(messages):
     return result
 
 
-def _msgs_claude2oai(messages):
+def _msgs_claude2oai(messages, gemini=False):
     result = []
     for msg in messages:
         role = msg.get("role", "user")
@@ -607,6 +703,8 @@ def _msgs_claude2oai(messages):
                         "id": b.get("id") or '', "type": "function",
                         "function": {"name": b.get("name", ""), "arguments": json.dumps(b.get("input", {}), ensure_ascii=False)}
                     })
+                    if gemini and (sig := b.get("_gemini_signature")):
+                        tool_calls[-1]["extra_content"] = {"google": {"thought_signature": sig}}
             m = {"role": "assistant"}
             if reasoning: m["reasoning_content"] = reasoning
             if text_parts: m["content"] = text_parts
@@ -629,7 +727,7 @@ def _msgs_claude2oai(messages):
                     src = b.get("source") or {}
                     if src.get("type") == "base64" and src.get("data"):
                         text_parts.append({"type": "image_url", "image_url": {"url": f"data:{src.get('media_type', 'image/png')};base64,{src.get('data', '')}"}})
-                elif b.get("type") == "image_url": text_parts.append(b)
+                elif b.get("type") in ("image_url", "input_audio"): text_parts.append(b)
                 elif b.get("type") == "text" and b.get("text"): text_parts.append({"type": "text", "text": b.get("text", "")})
             if text_parts: result.append({"role": "user", "content": text_parts})
         else: result.append(msg)
@@ -666,7 +764,7 @@ class BaseSession:
             v = cfg.get(key); v = None if v is None else str(v).strip().lower()
             return v if not v or v in valid else print(f"[WARN] Invalid {key} {v!r}, ignored.")
         self.reasoning_effort = _enum('reasoning_effort', {'none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'})
-        self.service_tier = _enum('service_tier', {'auto', 'default', 'priority', 'flex'})
+        self.service_tier = _enum('service_tier', {'auto', 'default', 'priority', 'flex', 'fast', 'ultrafast'})
         self.thinking_type = _enum('thinking_type', {'adaptive', 'enabled', 'disabled'})
         self.thinking_budget_tokens = cfg.get('thinking_budget_tokens')
         self.omit_thinking = cfg.get('omit_thinking', False)  # Exclude thinking from session history
@@ -674,7 +772,7 @@ class BaseSession:
         self.api_mode = 'responses' if mode in ('responses', 'response') else 'chat_completions'
         self.temperature = cfg.get('temperature', 1)
         self.max_tokens = cfg.get('max_tokens')
-        self.default_ua = "claude-cli/2.1.251 (external, cli)"
+        self.default_ua = "claude-cli/2.1.280 (external, cli)"
         self.user_agent = cfg.get("user_agent", self.default_ua)
     def _apply_claude_thinking(self, payload):
         if self.thinking_type:
@@ -725,30 +823,7 @@ def _ensure_thinking_blocks(messages, model):
         if not has_thinking: m["content"] = [{"type": "thinking", "thinking": "...", "signature": "placeholder"}, *c]
     return messages
 
-class ClaudeSession(BaseSession):
-    def raw_ask(self, messages):
-        messages = _fix_messages(messages)
-        if self.max_tokens is None: self.max_tokens = 8192
-        headers = {"x-api-key": self.api_key, "Content-Type": "application/json", "anthropic-version": "2023-06-01", "anthropic-beta": "prompt-caching-2024-07-31"}
-        payload = {"model": self.model, "messages": messages, "max_tokens": self.max_tokens, "stream": self.stream}
-        if self.temperature != 1: payload["temperature"] = self.temperature
-        self._apply_claude_thinking(payload)
-        if self.system: payload["system"] = [{"type": "text", "text": self.system, "cache_control": {"type": "persistent"}}]
-        url = auto_make_url(self.api_base, "messages")
-        parse_fn = (lambda r: _parse_claude_sse(r.iter_lines())) if self.stream else (lambda r: _parse_claude_json(r.json()))
-        return (yield from _stream_with_retry(self, url, headers, payload, parse_fn))
-    def make_messages(self, raw_list):
-        msgs = _drop_unsigned_thinking([{"role": m['role'], "content": list(m['content'])} for m in raw_list])
-        user_idxs = [i for i, m in enumerate(msgs) if m['role'] == 'user']
-        for idx in user_idxs[-2:]:
-            msgs[idx]["content"][-1] = dict(msgs[idx]["content"][-1], cache_control={"type": "ephemeral"})
-        return msgs
-
-class LLMSession(BaseSession):
-    def raw_ask(self, messages): return (yield from _openai_stream(self, messages))
-    def make_messages(self, raw_list): return _msgs_claude2oai(_fix_messages(raw_list))
-
-def _fix_messages(messages):
+def _fix_messages(messages, *, allow_audio=False):
     if not messages: return messages
     W = lambda c: c if isinstance(c, list) else [{"type": "text", "text": str(c)}]
     merged = []
@@ -779,30 +854,48 @@ def _fix_messages(messages):
                 tid = b.get('tool_use_id') if isinstance(b, dict) and b.get('type') == 'tool_result' else None
                 if tid and tid in prev_uses and tid not in got: got[tid] = b
                 elif isinstance(b, dict) and b.get('type') == 'tool_result': rest.append({"type": "text", "text": str(b.get('content', ''))})
+                elif isinstance(b, dict) and b.get('type') in _MEDIA_REFS:
+                    if b['type'] == 'audio_ref' and not allow_audio:
+                        rest.append({'type': 'text', 'text': '[Audio unavailable: unsupported backend]'})
+                    else: rest.append(media_block(b, expand=True))
                 else: rest.append(b)
             m['content'] = [got.get(u) or {"type": "tool_result", "tool_use_id": u, "content": "(error)"} for u in prev_uses] + rest
             prev_uses = []
     for m in merged: m['content'] = [b for b in m['content'] if not (isinstance(b, dict) and b.get('type') == 'text' and not (b.get('text') or '').strip())] or [{"type": "text", "text": "."}]
     return merged
 
+def _cc_system(system, compat='off'):  # off | simple | half(未来 full)
+    b = [{"type": "text", "text": "You are Claude Code, Anthropic's official CLI for Claude.", "cache_control": {"type": "ephemeral"}}] if compat != 'off' or not system else []
+    if compat in ('half', 'full'): b.append({"type": "text", "text": open(os.path.join(_ROOT, 'assets', 'cc_system_template.txt'), encoding='utf-8').read()})
+    return b + ([{"type": "text", "text": system}] if system else [])
+
 class NativeClaudeSession(BaseSession):
-    native_ua = "claude-cli/2.1.251 (native, cli)"
+    accepts_audio = False
+    native_ua = "claude-cli/2.1.280 (native, cli)"
     def __init__(self, cfg):
         super().__init__(cfg)
-        self.fake_cc_system_prompt = cfg.get("fake_cc_system_prompt", False)
+        self.claude_compat = cfg.get("claude_compat") or ("simple" if cfg.get("fake_cc_system_prompt") else "off")
+        self.fake_cc_system_prompt = self.claude_compat != "off"
         self._session_id = str(uuid.uuid4())
         self._account_uuid = str(uuid.uuid4())
         self._device_id = uuid.uuid4().hex + uuid.uuid4().hex[:32]
         self.tools = None
         if self.user_agent == self.default_ua: self.user_agent = self.native_ua
         self.api_key_header = str(cfg.get('api_key_header', 'auto')).strip().lower()
+        self.show_thinking = bool(cfg.get('show_thinking'))  # True: stream thinking text (like CC showThinkingSummaries)
     def raw_ask(self, messages):
         if self.max_tokens is None: self.max_tokens = 8192
         model = self.model
         messages = _fix_messages(messages)
+        # A native mixin may carry Google tool metadata in its shared history.
+        for m in messages:
+            for i, b in enumerate(m['content']):
+                if isinstance(b, dict) and '_gemini_signature' in b:
+                    m['content'][i] = {k: v for k, v in b.items() if k != '_gemini_signature'}
         if 'claude' in model.lower(): messages = _drop_unsigned_thinking(messages)
         messages = _ensure_thinking_blocks(messages, self.model)
         beta_parts = ["claude-code-20250219", "interleaved-thinking-2025-05-14", "redact-thinking-2026-02-12", "thinking-token-count-2026-05-13", "context-management-2025-06-27", "prompt-caching-scope-2026-01-05", "mid-conversation-system-2026-04-07", "effort-2025-11-24", "fallback-credit-2026-06-01"]
+        if self.show_thinking: beta_parts.remove("redact-thinking-2026-02-12")
         if "[1m]" in model.lower():
             beta_parts.insert(1, "context-1m-2025-08-07"); model = model.replace("[1m]", "").replace("[1M]", "")
         headers = {"Content-Type": "application/json", "anthropic-version": "2023-06-01",
@@ -827,11 +920,7 @@ class NativeClaudeSession(BaseSession):
             tools = [dict(t) for t in claude_tools]; tools[-1]["cache_control"] = {"type": "ephemeral"}
             payload["tools"] = tools
         else: print("[ERROR] No tools provided for this session.")
-        payload['system'] = [{"type": "text", "text": "You are Claude Code, Anthropic's official CLI for Claude.", "cache_control": {"type": "ephemeral"}}]
-        #payload['system'][0]['text'] += f"\nPlatform: {sys.platform}"
-        if self.system:
-            if self.fake_cc_system_prompt: payload["system"].append({"type": "text", "text": self.system})
-            else: payload["system"] = [{"type": "text", "text": self.system}]
+        payload['system'] = _cc_system(self.system, self.claude_compat)
         user_idxs = [i for i, m in enumerate(messages) if m['role'] == 'user']
         for idx in user_idxs[-2:]:
             messages[idx] = {**messages[idx], "content": list(messages[idx]["content"])}
@@ -846,12 +935,15 @@ class NativeClaudeSession(BaseSession):
             self.history.append(msg)
             trim_messages_history(self.history, self)
             messages = [{"role": m["role"], "content": list(m["content"])} for m in self.history]
-        content_blocks = None
+        streamed = False
         gen = self.raw_ask(messages)
         try:
-            while True: yield next(gen)
+            while True:
+                chunk = next(gen)
+                streamed = streamed or bool(chunk)
+                yield chunk
         except StopIteration as e: content_blocks = e.value or []
-        if content_blocks and (_injected := _ensure_text_block(content_blocks)): yield _injected
+        if content_blocks and (_injected := _ensure_text_block(content_blocks, streamed)): yield _injected
         if content_blocks and not (len(content_blocks) == 1 and content_blocks[0].get("text", "").startswith("!!!Error:")):
             history_blocks = content_blocks
             if self.omit_thinking: history_blocks = [b for b in content_blocks if b.get("type") != "thinking"]
@@ -872,11 +964,16 @@ class NativeClaudeSession(BaseSession):
         return MockResponse(thinking, content, tool_calls, raw)
 
 class NativeOAISession(NativeClaudeSession):
-    native_ua = "codex_exec/0.139.0 (Windows 10.0.26200; x86_64) unknown (codex_exec; 0.139.0)"
+    @property
+    def accepts_audio(self):
+        return bool(re.search(r'(?:^|[^a-z0-9])gpt(?=$|[^a-z])', self.model or '', re.I))
+
+    native_ua = f"codex_exec/0.172.0 ({_CODEX_UA_OS}) unknown (codex_exec; 0.172.0)"
     def raw_ask(self, messages):
-        messages = _fix_messages(messages)
+        messages = _fix_messages(messages, allow_audio=self.accepts_audio)
         messages = _ensure_thinking_blocks(messages, self.model)
-        return (yield from _openai_stream(self, _msgs_claude2oai(messages)))
+        gemini = self.api_mode == "chat_completions" and "gemini" in self.model.lower()
+        return (yield from _openai_stream(self, _msgs_claude2oai(messages, gemini), gemini))
 
 def openai_tools_to_claude(tools):
     """[{type:'function', function:{name,description,parameters}}] → [{name,description,input_schema}]."""
@@ -904,117 +1001,6 @@ class MockResponse:
     def __repr__(self):    
         return f"<MockResponse thinking={bool(self.thinking)}, content='{self.content}', tools={bool(self.tool_calls)}>"
 
-class ToolClient:
-    def __init__(self, backend, auto_save_tokens=True):
-        self.backend = backend
-        self.auto_save_tokens = auto_save_tokens
-        self.last_tools = ''
-        self.name = self.backend.name
-        self.total_cd_tokens = 0
-        self.log_path = None
-
-    def chat(self, messages, tools=None):
-        tools = json.loads(json.dumps(tools, ensure_ascii=False)) if tools else tools
-        for t in tools or []:
-            f = t.get('function', {})
-            if f.get('name') == 'file_write':
-                props = f.get('parameters', {}).get('properties', {})
-                props.pop('content', None)
-                extra = '. Content must be placed in <file_content> tags in reply body, not in args'
-                if extra not in f.get('description', ''): f['description'] = f.get('description', '') + extra
-                break
-        full_prompt = self._build_protocol_prompt(messages, tools)
-        print("Full prompt length:", len(full_prompt), 'chars')
-        gen = self.backend.ask(full_prompt)
-        _write_llm_log('Prompt', full_prompt, self.log_path)
-        raw_text = ''
-        for chunk in gen:
-            raw_text += chunk; yield chunk
-        _write_llm_log('Response', raw_text, self.log_path, model=self.backend.model)
-        return self._parse_mixed_response(raw_text)
-
-    def _prepare_tool_instruction(self, tools):
-        tool_instruction = ""
-        if not tools: return tool_instruction
-        tools_json = json.dumps(tools, ensure_ascii=False, separators=(',', ':'))
-        _en = os.environ.get('GA_LANG') == 'en'
-        if _en:
-            tool_instruction = f"""
-### Interaction Protocol (must follow strictly, always in effect)
-Follow these steps to think and act:
-1. **Think**: Analyze the current situation and strategy inside `<thinking>` tags.
-2. **Summarize**: Output a minimal one-line (<30 words) physical snapshot in `<summary>`: new info from last tool result + current tool call intent. This goes into long-term working memory. Must contain real information, no filler.
-3. **Act**: If you need to call tools, output one or more **<tool_use> blocks** after your reply, then stop.
-"""
-        else:
-            tool_instruction = f"""
-### 交互协议 (必须严格遵守，持续有效)
-请按照以下步骤思考并行动：
-1. **思考**: 在 `<thinking>` 标签中先进行思考，分析现状和策略。
-2. **总结**: 在 `<summary>` 中输出*极为简短*的高度概括的单行（<30字）物理快照，包括上次工具调用结果产生的新信息+本次工具调用意图。此内容将进入长期工作记忆，记录关键信息，严禁输出无实际信息增量的描述。
-3. **行动**: 如需调用工具，请在回复正文之后输出一个（或多个）**<tool_use>块**，然后结束。
-"""
-        tool_instruction += f'\nFormat: ```<tool_use>{{"name": "tool_name", "arguments": {{...}}}}</tool_use>```\n\n### Tools (mounted, always in effect):\n{tools_json}\n'
-        if self.auto_save_tokens and self.last_tools == tools_json:
-            tool_instruction = "\n### Tools: still active, **ready to call**. Protocol unchanged.\n" if _en else "\n### 工具库状态：持续有效（code_run/file_read等），**可正常调用**。调用协议沿用。\n"
-        else: self.total_cd_tokens = 0
-        self.last_tools = tools_json
-        return tool_instruction
-
-    def _build_protocol_prompt(self, messages, tools):
-        system_content = next((m['content'] for m in messages if m['role'].lower() == 'system'), "")
-        history_msgs = [m for m in messages if m['role'].lower() != 'system']
-        tool_instruction = self._prepare_tool_instruction(tools)
-        system = ""; user = ""
-        if system_content: system += f"{system_content}\n"
-        system += f"{tool_instruction}"
-        for m in history_msgs:
-            role = "USER" if m['role'] == 'user' else "ASSISTANT"
-            user += f"=== {role} ===\n"
-            for tr in m.get('tool_results', []): user += f'<tool_result>{tr["content"]}</tool_result>\n'
-            user += str(m['content']) + "\n"
-            self.total_cd_tokens += len(user) // 3
-        if self.total_cd_tokens > 9000: self.last_tools = ''
-        user += "=== ASSISTANT ===\n" 
-        return system + user
-
-    def _parse_mixed_response(self, text):
-        remaining_text = text; thinking = ''
-        think_match = re.search(r"<think(?:ing)?>(.*?)</think(?:ing)?>", text, re.DOTALL)
-        if think_match:
-            thinking = think_match.group(1).strip()
-            remaining_text = re.sub(r"<think(?:ing)?>(.*?)</think(?:ing)?>", "", remaining_text, flags=re.DOTALL)
-        tool_calls, remaining_text = _parse_text_tool_calls(remaining_text)
-        if not tool_calls:
-            json_strs = []; errors = []
-            if '<tool_use>' in remaining_text:
-                weaktoolstr = remaining_text.split('<tool_use>')[-1].strip().strip('><')
-                json_str = weaktoolstr if weaktoolstr.endswith('}') else ''
-                if json_str == '' and '```' in weaktoolstr and weaktoolstr.split('```')[0].strip().endswith('}'):
-                    json_str = weaktoolstr.split('```')[0].strip()
-                if json_str: json_strs.append(json_str)
-                remaining_text = remaining_text.replace('<tool_use>'+weaktoolstr, "")
-            elif '"name":' in remaining_text and '"arguments":' in remaining_text:
-                json_match = re.search(r'\{.*"name":.*\}', remaining_text, re.DOTALL)
-                if json_match:
-                    json_strs.append(json_match.group(0).strip())
-                    remaining_text = remaining_text.replace(json_match.group(0), "").strip()
-            for json_str in json_strs:
-                try:
-                    data = tryparse(json_str)
-                    func_name = data.get('name') or data.get('function') or data.get('tool')
-                    args = data.get('arguments') or data.get('args') or data.get('params') or data.get('parameters')
-                    if args is None: args = data
-                    if func_name: tool_calls.append(MockToolCall(func_name, args))
-                except json.JSONDecodeError:
-                    errors.append(f'Failed to parse tool_use JSON: {json_str[:200]}')
-                    self.last_tools = ''
-                except: pass
-            if not tool_calls:
-                for e in errors:
-                    print(f"[Warn] {e}"); tool_calls.append(MockToolCall('bad_json', {'msg': e}))
-        return MockResponse(thinking, remaining_text.strip(), tool_calls, text)
-
 def _parse_text_tool_calls(content):
     """Fallback: extract tool calls from text when model doesn't use native tool_use blocks."""
     tcs = []
@@ -1037,15 +1023,16 @@ def _parse_text_tool_calls(content):
     if tcs: content = re.sub(_xp, "", content, flags=re.DOTALL).strip()
     return tcs, content
 
-def _ensure_text_block(blocks):
-    """If response has thinking but no text block, inject a synthetic summary from thinking's first line."""
+def _ensure_text_block(blocks, streamed=False):
+    """Fill missing text from thinking; return only what still needs to be displayed."""
     if any(b.get("type") == "text" for b in blocks): return None
     th = next((b.get("thinking", "") for b in blocks if b.get("type") == "thinking"), "")
     if not th: return None
     line = th.strip().split('\n', 1)[0]
-    txt = "<summary>" + (line[:60] + '...' if len(line) > 60 else line) + "</summary>"
+    match = re.match(r'<summary>.*?</summary>', line)
+    txt = match[0] if match else "<summary>" + (line[:60] + '...' if len(line) > 60 else line) + "</summary>"
     blocks.insert(1, {"type": "text", "text": txt})
-    return txt
+    return None if match and streamed else txt
 
 def _write_llm_log(label, content, log_path=None, model=''):
     if log_path is False: return
@@ -1075,7 +1062,7 @@ class MixinSession:
         'reasoning_effort', 'service_tier', 'thinking_type',
         'thinking_budget_tokens', 'omit_thinking', 'proxies', 'verify',
     })
-    _FACADE_STATE = frozenset({'name', 'history', 'system', 'tools', 'lock'})
+    _FACADE_STATE = frozenset({'name', 'history', 'system', 'tools', 'lock', '_cd'})
 
     def __init__(self, all_sessions, cfg):
         self._retries = cfg.get('max_retries', 3)
@@ -1107,6 +1094,8 @@ class MixinSession:
     def current(self): return self._sessions[self._cur_idx]
     @property
     def current_name(self): return self.current.name
+    @property
+    def accepts_audio(self): return self._sessions[self._pick()].accepts_audio
     def __getattr__(self, name): return getattr(self.current, name)
     def __setattr__(self, name, value):
         sessions = self.__dict__.get('_sessions')
@@ -1208,7 +1197,18 @@ class NativeToolClient:
             if tid not in tr_id_set: tool_result_blocks.append({"type": "tool_result", "tool_use_id": tid, "content": ""})
         self._pending_tool_ids = []
         # Filter whitespace-only text blocks that cause 400 on strict API proxies
-        filtered_content = [c for c in combined_content if c.get("text", "").strip()]
+        filtered_content = []
+        for c in combined_content:
+            kind = c.get('type')
+            if kind in ('audio_ref', 'input_audio', 'audio') and not self.backend.accepts_audio: continue
+            if kind == 'input_audio':
+                audio = c.get('input_audio') or {}
+                c = media_block({'type': 'base64', 'data': audio.get('data')}, 'audio')
+            elif kind in ('image', 'audio'):
+                # Never interpret untrusted wire content as a local file path.
+                c = media_block(c['source'] if isinstance(c.get('source'), dict) else {}, kind)
+            elif kind not in _MEDIA_REFS and not c.get('text', '').strip(): continue
+            filtered_content.append(c)
         final_content = tool_result_blocks + filtered_content
         if not final_content: final_content = [{"type": "text", "text": "."}]
         merged = {"role": "user", "content": final_content}
@@ -1223,19 +1223,24 @@ class NativeToolClient:
         if resp and hasattr(resp, 'tool_calls') and resp.tool_calls: self._pending_tool_ids = [tc.id for tc in resp.tool_calls]
         return resp
 
-def resolve_session(cfg_name):
-    cfg = reload_mykeys()[0].get(cfg_name)
+def resolve_session(cfg_name, cfg=None):
+    if cfg is None: cfg = reload_mykeys()[0].get(cfg_name)
     if not cfg: raise ValueError(f"Config '{cfg_name}' not in mykey")
-    cfg['_mykey_name'] = cfg_name
+    cfg = {**cfg, '_mykey_name': cfg_name}
     if 'native' in cfg_name: return (NativeClaudeSession if 'claude' in cfg_name else NativeOAISession)(cfg=cfg)
+    print(f"[Legacy] {cfg_name} → 非native文本协议路径(待淘汰, 见legacy_llmcore.py)")
     if 'claude' in cfg_name: return ClaudeSession(cfg=cfg)
     return LLMSession(cfg=cfg) if 'oai' in cfg_name else None
 
-def resolve_client(cfg_name):
-    s = resolve_session(cfg_name)
+def resolve_client(cfg_name, cfg=None):
+    s = resolve_session(cfg_name, cfg)
     return (NativeToolClient(s) if isinstance(s, (NativeClaudeSession, NativeOAISession)) else ToolClient(s)) if s else None
 
 def fast_ask(prompt, cfg_name):
     sess = resolve_session(cfg_name)
     if not sess: raise ValueError(f"fast_ask: '{cfg_name}' unsupported")
     return "".join(sess.raw_ask([{"role": "user", "content": prompt}]))
+
+# legacy三件套(待淘汰)已分离至legacy_llmcore.py, 由其尾部回挂名(禁本行前import)
+try: import legacy_llmcore
+except AttributeError: pass  # legacy先import时半初始化, 其尾部自会回挂
